@@ -4,6 +4,18 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(target_os = "linux")]
+use std::{
+    io,
+    sync::{Mutex, MutexGuard},
+};
+
+#[cfg(target_os = "linux")]
+mod durable;
+
+#[cfg(target_os = "linux")]
+use durable::Store;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Scope {
     pub tenant: String,
@@ -41,7 +53,7 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestKey {
     pub environment: String,
     pub thread: String,
@@ -192,6 +204,8 @@ pub enum Reject {
     AboveCeiling,
     ProviderUnavailable,
     PolicyUnavailable,
+    ClockRollback,
+    StoreUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,19 +277,59 @@ struct Entry {
 pub enum RegistrationError {
     InvalidRecord,
     DuplicateKey,
+    Expired,
+    StoreUnavailable,
 }
 
 #[derive(Default)]
 pub struct PermitLedger {
     requests: HashMap<RequestKey, Entry>,
     latest_ms: AtomicU64,
+    #[cfg(target_os = "linux")]
+    store: Option<Mutex<Store>>,
 }
 
 impl PermitLedger {
-    fn effective_time(&self, now_ms: u64) -> u64 {
-        self.latest_ms
+    #[cfg(target_os = "linux")]
+    pub fn create_durable(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            store: Some(Mutex::new(Store::create(path)?)),
+            ..Self::default()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_durable(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            store: Some(Mutex::new(Store::open(path)?)),
+            ..Self::default()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn store(&self) -> Result<Option<MutexGuard<'_, Store>>, Reject> {
+        self.store
+            .as_ref()
+            .map(|store| {
+                let store = store.lock().map_err(|_| Reject::StoreUnavailable)?;
+                if store.failed() {
+                    return Err(Reject::StoreUnavailable);
+                }
+                Ok(store)
+            })
+            .transpose()
+    }
+
+    fn effective_time(&self, now_ms: u64) -> Result<u64, Reject> {
+        #[cfg(target_os = "linux")]
+        if let Some(mut store) = self.store()? {
+            store.advance(now_ms)?;
+            return Ok(now_ms);
+        }
+        Ok(self
+            .latest_ms
             .fetch_max(now_ms, Ordering::Relaxed)
-            .max(now_ms)
+            .max(now_ms))
     }
 
     pub fn register(&mut self, request: PendingRequest) -> Result<(), RegistrationError> {
@@ -289,26 +343,51 @@ impl PermitLedger {
         {
             return Err(RegistrationError::InvalidRecord);
         }
-        match self.requests.entry(key.clone()) {
-            std::collections::hash_map::Entry::Occupied(_) => Err(RegistrationError::DuplicateKey),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(Entry {
-                    request,
-                    status: Status::Pending,
-                });
-                Ok(())
-            }
+        if self.requests.contains_key(key) {
+            return Err(RegistrationError::DuplicateKey);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(mut store) = self
+            .store()
+            .map_err(|_| RegistrationError::StoreUnavailable)?
+        {
+            store.register(&request)?;
+        }
+        self.requests.insert(
+            key.clone(),
+            Entry {
+                request,
+                status: Status::Pending,
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn resolution_receipt(&self, key: &RequestKey) -> Result<Option<Receipt>, Reject> {
+        let mut store = self.store()?.ok_or(Reject::StoreUnavailable)?;
+        store.verify()?;
+        Ok(store.receipt(key).cloned())
     }
 
     pub fn close(&mut self, key: &RequestKey, revision: u64) -> bool {
-        let Some(entry) = self.requests.get_mut(key) else {
+        let Some(entry) = self.requests.get(key) else {
             return false;
         };
         if entry.request.revision != revision || entry.status != Status::Pending {
             return false;
         }
-        entry.status = Status::Closed;
+        #[cfg(target_os = "linux")]
+        match self.store() {
+            Ok(Some(mut store)) => {
+                if !store.close(key) {
+                    return false;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        self.requests.get_mut(key).expect("checked entry").status = Status::Closed;
         true
     }
 
@@ -318,7 +397,9 @@ impl PermitLedger {
         lane: &LiveLane<'_>,
         now_ms: u64,
     ) -> Vec<&'a RequestKey> {
-        let now_ms = self.effective_time(now_ms);
+        let Ok(now_ms) = self.effective_time(now_ms) else {
+            return Vec::new();
+        };
         let mut keys: Vec<_> = self
             .requests
             .values()
@@ -336,7 +417,7 @@ impl PermitLedger {
         key: &RequestKey,
         now_ms: u64,
     ) -> Option<ApprovalView<'a>> {
-        let now_ms = self.effective_time(now_ms);
+        let now_ms = self.effective_time(now_ms).ok()?;
         let entry = self.requests.get(key)?;
         visible(entry, caller, lane, now_ms).ok()?;
         let RequestKind::Approval { prompt, reason, .. } = &entry.request.kind else {
@@ -358,25 +439,49 @@ impl PermitLedger {
         now_ms: u64,
         policy: Option<&dyn CommandPolicy>,
     ) -> Receipt {
-        let now_ms = self.effective_time(now_ms);
+        let effective_time = self.effective_time(now_ms);
         let mut receipt = Receipt {
-            version: 1,
-            evaluated_at_ms: now_ms,
+            version: if self.is_durable() { 2 } else { 1 },
+            evaluated_at_ms: effective_time.unwrap_or(now_ms),
             actor: caller.actor(),
             approver_session: None,
             action: attempt.action,
             binding: None,
             outcome: Outcome::Rejected(Reject::Unauthorized),
         };
-        receipt.outcome = match self.resolve(caller, lane, &attempt, now_ms, policy, &mut receipt) {
+        receipt.outcome = match effective_time
+            .and_then(|time| self.resolve(caller, lane, &attempt, time, policy, &mut receipt))
+        {
             Ok((decision, basis)) => Outcome::Resolved { decision, basis },
             Err(reject) => Outcome::Rejected(reject),
         };
+        #[cfg(target_os = "linux")]
+        if self.store.is_some() && matches!(receipt.outcome, Outcome::Resolved { .. }) {
+            let saved = self
+                .store()
+                .and_then(|store| store.ok_or(Reject::StoreUnavailable)?.resolve(&receipt));
+            if let Err(reject) = saved {
+                receipt.outcome = Outcome::Rejected(reject);
+            }
+        }
+        if let Outcome::Resolved { decision, .. } = receipt.outcome {
+            self.requests
+                .get_mut(attempt.key)
+                .expect("resolved entry")
+                .status = Status::Resolved(decision);
+        }
         receipt
     }
 
+    fn is_durable(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.store.is_some();
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
+
     fn resolve(
-        &mut self,
+        &self,
         caller: Caller<'_>,
         lane: &LiveLane<'_>,
         attempt: &Attempt<'_>,
@@ -398,12 +503,31 @@ impl PermitLedger {
             return Err(Reject::ScopeMismatch);
         }
         if let Caller::Person(session) = caller {
-            receipt.approver_session = Some(session.session_id.to_owned());
+            if !self.is_durable() {
+                receipt.approver_session = Some(session.session_id.to_owned());
+            }
             if lane.mode > session.max_runtime || lane.interaction > session.max_interaction {
                 return Err(Reject::AboveCeiling);
             }
         }
-        let entry = self.requests.get_mut(attempt.key).ok_or(Reject::NotFound)?;
+        #[cfg(target_os = "linux")]
+        if let Some(store) = self.store()? {
+            if let Some(binding) = store
+                .receipt(attempt.key)
+                .and_then(|receipt| receipt.binding.as_ref())
+            {
+                if &binding.scope != lane.scope {
+                    return Err(Reject::ScopeMismatch);
+                }
+                receipt.binding = Some(binding.clone());
+                return Err(if binding.revision == attempt.revision {
+                    Reject::Replay
+                } else {
+                    Reject::StaleRevision
+                });
+            }
+        }
+        let entry = self.requests.get(attempt.key).ok_or(Reject::NotFound)?;
         if &entry.request.scope != lane.scope {
             return Err(Reject::ScopeMismatch);
         }
@@ -437,7 +561,6 @@ impl PermitLedger {
         {
             return Err(Reject::DecisionNotOffered);
         }
-        entry.status = Status::Resolved(decision);
         Ok((decision, basis))
     }
 }

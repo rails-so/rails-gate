@@ -508,6 +508,208 @@ fn receipts_are_deterministic_and_replays_cannot_replace_the_original_decision()
 
 struct FixedVerdict(CommandVerdict);
 
+#[cfg(target_os = "linux")]
+mod durable {
+    use super::*;
+    use std::{
+        fs,
+        io::ErrorKind,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct StoreDir(PathBuf);
+
+    impl StoreDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let parent =
+                std::env::temp_dir().join(format!("rails-gate-{}-{id}", std::process::id()));
+            fs::create_dir(&parent).unwrap();
+            Self(parent)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("ledger")
+        }
+    }
+
+    impl Drop for StoreDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn restart_preserves_receipt_and_rejects_replay_rollback_and_expiry_extension() {
+        let directory = StoreDir::new();
+        let path = directory.path();
+        let scope = scope();
+        let lane = lane(&scope);
+        let session = person();
+        let caller = Caller::Person(&session);
+        let action = Action::Person(Decision::AcceptForSession);
+        let mut ledger = PermitLedger::create_durable(&path).unwrap();
+        let key = register(&mut ledger, approval(&scope, "resolved"));
+        let pending = register(&mut ledger, approval(&scope, "pending"));
+        let closed = register(&mut ledger, approval(&scope, "closed"));
+        assert!(ledger.close(&closed, REVISION));
+        let original = ledger.decide(caller, &lane, attempt(&key, &scope, action), NOW, None);
+        assert_eq!(
+            original.outcome,
+            Outcome::Resolved {
+                decision: Decision::AcceptForSession,
+                basis: Basis::Person
+            }
+        );
+        assert_eq!(original.approver_session, None);
+        drop(ledger);
+
+        let disk = fs::read_to_string(path.join("state")).unwrap();
+        for sensitive_fixture in ["cargo check", "Verify the lane build", APPROVER_SESSION] {
+            assert!(!disk.contains(sensitive_fixture));
+        }
+        fs::write(path.join("state.next"), "interrupted staging write").unwrap();
+        let mut ledger = PermitLedger::open_durable(&path).unwrap();
+        assert_eq!(ledger.resolution_receipt(&key), Ok(Some(original.clone())));
+        assert_eq!(
+            ledger.register(approval(&scope, "resolved")),
+            Err(RegistrationError::DuplicateKey)
+        );
+        assert_eq!(
+            ledger.register(approval(&scope, "closed")),
+            Err(RegistrationError::DuplicateKey)
+        );
+        assert_eq!(
+            ledger.register(PendingRequest {
+                expires_at_ms: EXPIRES + 100,
+                ..approval(&scope, "pending")
+            }),
+            Err(RegistrationError::DuplicateKey)
+        );
+        assert_eq!(register(&mut ledger, approval(&scope, "pending")), pending);
+        let rollback = ledger.decide(
+            caller,
+            &lane,
+            attempt(&pending, &scope, action),
+            NOW - 1,
+            None,
+        );
+        assert_eq!(rollback.outcome, Outcome::Rejected(Reject::ClockRollback));
+        let replay = ledger.decide(
+            caller,
+            &lane,
+            attempt(&key, &scope, Action::Person(Decision::Decline)),
+            NOW,
+            None,
+        );
+        assert_eq!(replay.outcome, Outcome::Rejected(Reject::Replay));
+        assert_hidden(&ledger, caller, &lane, &pending, EXPIRES);
+        drop(ledger);
+
+        let mut ledger = PermitLedger::open_durable(&path).unwrap();
+        for request in ["pending", "closed"] {
+            let extended = PendingRequest {
+                expires_at_ms: EXPIRES + 100,
+                ..approval(&scope, request)
+            };
+            assert_eq!(
+                ledger.register(extended),
+                Err(RegistrationError::DuplicateKey)
+            );
+        }
+        assert_eq!(
+            ledger.register(approval(&scope, "new-expired")),
+            Err(RegistrationError::Expired)
+        );
+        let replay = ledger.decide(caller, &lane, attempt(&key, &scope, action), EXPIRES, None);
+        assert_eq!(replay.outcome, Outcome::Rejected(Reject::Replay));
+        assert_eq!(ledger.resolution_receipt(&key), Ok(Some(original)));
+    }
+
+    #[test]
+    fn same_store_excludes_other_openers_and_never_overwrites_a_corrupt_snapshot() {
+        let directory = StoreDir::new();
+        let path = directory.path();
+        let scope = scope();
+        let mut ledger = PermitLedger::create_durable(&path).unwrap();
+        let key = register(&mut ledger, approval(&scope, "request"));
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    assert_eq!(
+                        PermitLedger::open_durable(&path).err().unwrap().kind(),
+                        ErrorKind::WouldBlock
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        let state = path.join("state");
+        let mut corrupt = fs::read(&state).unwrap();
+        let end = corrupt.len() - 2;
+        corrupt[end] ^= 1;
+        fs::write(&state, &corrupt).unwrap();
+        let decision = ledger.decide(
+            Caller::Person(&person()),
+            &lane(&scope),
+            attempt(&key, &scope, Action::Person(Decision::Accept)),
+            NOW,
+            None,
+        );
+        assert_eq!(
+            decision.outcome,
+            Outcome::Rejected(Reject::StoreUnavailable)
+        );
+        drop(ledger);
+        assert_eq!(
+            PermitLedger::open_durable(&path).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            PermitLedger::create_durable(&path).err().unwrap().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&state).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn failed_write_cannot_return_a_resolution() {
+        let directory = StoreDir::new();
+        let path = directory.path();
+        let scope = scope();
+        let lane = lane(&scope);
+        let session = person();
+        let caller = Caller::Person(&session);
+        let mut ledger = PermitLedger::create_durable(&path).unwrap();
+        let key = register(&mut ledger, approval(&scope, "request"));
+        let action = Action::Person(Decision::Accept);
+        assert_eq!(ledger.list(caller, &lane, NOW), [&key]);
+        fs::create_dir(path.join("state.next")).unwrap();
+        let failed = ledger.decide(caller, &lane, attempt(&key, &scope, action), NOW, None);
+        assert_eq!(failed.outcome, Outcome::Rejected(Reject::StoreUnavailable));
+        assert_eq!(
+            ledger.resolution_receipt(&key),
+            Err(Reject::StoreUnavailable)
+        );
+        drop(ledger);
+        assert!(PermitLedger::open_durable(&path).is_err());
+        fs::remove_dir(path.join("state.next")).unwrap();
+        let mut ledger = PermitLedger::open_durable(&path).unwrap();
+        assert_eq!(ledger.resolution_receipt(&key), Ok(None));
+        register(&mut ledger, approval(&scope, "request"));
+        let recovered = ledger.decide(caller, &lane, attempt(&key, &scope, action), NOW, None);
+        assert_eq!(
+            recovered.outcome,
+            Outcome::Resolved {
+                decision: Decision::Accept,
+                basis: Basis::Person
+            }
+        );
+    }
+}
+
 impl CommandPolicy for FixedVerdict {
     fn evaluate(&self, _: LaneCommand<'_>) -> CommandVerdict {
         self.0
