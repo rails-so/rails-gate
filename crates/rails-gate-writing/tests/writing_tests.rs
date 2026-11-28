@@ -1,7 +1,7 @@
 use rails_gate_writing::{
-    default_spelling_forms, evaluate, handle_pre_tool_use, ChecksConfig, EmojiPolicy,
-    EvaluateRequest, HardBan, PreToolUseInput, PunctuationConfig, QuestionInput, RetiredTerm,
-    Severity, SurfaceConfig,
+    default_spelling_forms, evaluate, handle_pre_tool_use, ChecksConfig, ColonLevel, EmojiPolicy,
+    EvaluateRequest, HardBan, ParenthesesLevel, PreToolUseInput, PunctuationConfig,
+    PunctuationLevel, QuestionInput, RetiredTerm, Severity, StructuralLevel, SurfaceConfig,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -182,6 +182,7 @@ fn hard_bans_literal_regex_and_surface_filtering() {
                 flags: None,
                 replacement: Some("Name the steps directly.".to_string()),
                 severity: Severity::Review,
+                origin: None,
                 surfaces: None,
             },
             HardBan {
@@ -191,6 +192,7 @@ fn hard_bans_literal_regex_and_surface_filtering() {
                 flags: Some("i".to_string()),
                 replacement: Some("Use a plain verb.".to_string()),
                 severity: Severity::Block,
+                origin: None,
                 surfaces: None,
             },
             HardBan {
@@ -200,6 +202,7 @@ fn hard_bans_literal_regex_and_surface_filtering() {
                 flags: None,
                 replacement: Some("Describe behavior directly.".to_string()),
                 severity: Severity::Block,
+                origin: None,
                 surfaces: Some(vec!["landing".to_string()]),
             },
         ],
@@ -244,8 +247,8 @@ fn hard_bans_literal_regex_and_surface_filtering() {
 fn retired_terms_and_raw_ids() {
     let config = ChecksConfig {
         retired_terms: vec![RetiredTerm {
-            word: "primitive".to_string(),
-            use_term: "Writing style".to_string(),
+            term: "primitive".to_string(),
+            replacement: "Writing style".to_string(),
             severity: None,
         }],
         ..ChecksConfig::default()
@@ -412,15 +415,17 @@ fn writing_checks_json_roundtrip() {
     });
 
     let cfg: ChecksConfig = serde_json::from_value(raw).expect("valid writing-checks.json");
-    assert_eq!(cfg.version, 1);
+    assert_eq!(cfg.checks_format, 1);
     assert_eq!(cfg.compile_hash.as_deref(), Some("sha256:deadbeef"));
     assert_eq!(
         cfg.punctuation,
         PunctuationConfig {
-            no_em_dash: true,
-            no_en_dash: true,
-            no_exclamation_in_deliverables: true,
-            no_prose_parens: false,
+            em_dash: PunctuationLevel::Forbid,
+            en_dash: PunctuationLevel::Forbid,
+            parentheses: ParenthesesLevel::Allow,
+            colons: ColonLevel::MaxOnePerParagraph,
+            spaced_hyphen_dash: PunctuationLevel::Forbid,
+            exclamation_in_deliverables: PunctuationLevel::Forbid,
         }
     );
     let res = evaluate(
@@ -565,6 +570,7 @@ fn benchmark_1000_word_document_under_5ms() {
                 flags: Some("i".to_string()),
                 replacement: Some("Use a plain verb.".to_string()),
                 severity: Severity::Block,
+                origin: None,
                 surfaces: None,
             },
             HardBan {
@@ -574,12 +580,13 @@ fn benchmark_1000_word_document_under_5ms() {
                 flags: None,
                 replacement: Some("List the steps directly.".to_string()),
                 severity: Severity::Review,
+                origin: None,
                 surfaces: None,
             },
         ],
         retired_terms: vec![RetiredTerm {
-            word: "primitive".to_string(),
-            use_term: "Writing style".to_string(),
+            term: "primitive".to_string(),
+            replacement: "Writing style".to_string(),
             severity: None,
         }],
         ..ChecksConfig::default()
@@ -622,5 +629,204 @@ fn benchmark_1000_word_document_under_5ms() {
     assert!(
         median_us < 5_000,
         "1,000-word evaluation took {median_us} us, exceeding 5,000 us (5 ms) budget"
+    );
+}
+
+#[test]
+fn canonical_compiled_desk_docs_conformance_and_latency() {
+    let fixture = include_str!("fixtures/compiled-desk-docs.json");
+    let config = ChecksConfig::from_json(fixture)
+        .expect("ChecksConfig::from_json must parse canonical WritingChecksJson with zero errors");
+
+    // 1. Verify canonical schema fields deserialized accurately.
+    assert_eq!(config.checks_format, 1);
+    let hash = config.compile_hash.as_deref().expect("compile_hash");
+    assert_eq!(hash.len(), 64);
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(config.surface.as_deref(), Some("desk-docs"));
+    assert_eq!(config.writing_as.as_deref(), Some("agent"));
+    assert_eq!(config.locale, "en-US");
+    assert_eq!(config.emoji_policy, EmojiPolicy::PreserveUserOnly);
+    assert_eq!(config.punctuation.em_dash, PunctuationLevel::Forbid);
+    assert_eq!(config.punctuation.en_dash, PunctuationLevel::Forbid);
+    assert_eq!(
+        config.punctuation.spaced_hyphen_dash,
+        PunctuationLevel::Forbid
+    );
+    assert_eq!(
+        config.punctuation.parentheses,
+        ParenthesesLevel::ForbidProse
+    );
+    assert_eq!(config.punctuation.colons, ColonLevel::MaxOnePerParagraph);
+    assert_eq!(
+        config.punctuation.exclamation_in_deliverables,
+        PunctuationLevel::Warn
+    );
+    assert!(config.spelling_forms.len() >= 90);
+    assert!(config.hard_bans.len() >= 5);
+    assert!(config
+        .hard_bans
+        .iter()
+        .any(|b| b.id == "neon-heres-a" && b.origin.as_deref() == Some("model:gemini-4-neon")));
+    assert_eq!(
+        config.forbid_jargon,
+        vec!["subagent".to_string(), "executor".to_string()]
+    );
+    assert_eq!(config.retired_terms.len(), 1);
+    assert_eq!(config.retired_terms[0].term, "primitive");
+    assert_eq!(config.retired_terms[0].replacement, "Writing style");
+    assert_eq!(
+        config.structural_checks.raw_ids_in_prose,
+        StructuralLevel::Error
+    );
+    assert_eq!(
+        config.structural_checks.retired_glossary_terms,
+        StructuralLevel::Warn
+    );
+    assert_eq!(
+        config.structural_checks.claims_done_on_hold,
+        StructuralLevel::Error
+    );
+    assert_eq!(config.structural_checks.rhythm_min_sentences, 6);
+    assert_eq!(config.limits.section_words_warn, Some(120));
+    assert_eq!(config.limits.doc_words_warn, Some(600));
+    assert_eq!(config.limits.section_words_block, Some(400));
+    assert_eq!(config.limits.doc_words_block, Some(2000));
+    assert_eq!(config.limits.question_chars_warn, Some(120));
+    assert_eq!(config.limits.question_why_words_warn, Some(25));
+    assert_eq!(config.limits.forbid_inbox_cta, Some(true));
+    assert_eq!(
+        config.keep_list,
+        vec![
+            "game-changer".to_string(),
+            "three parts, built in order".to_string()
+        ]
+    );
+    assert_eq!(config.active_model.as_deref(), Some("gemini-4-neon"));
+
+    // 2. Clean sample doc evaluates cleanly with zero findings.
+    let clean_doc = "# Release Plan\n\nWe ship the compiled writing checks on Tuesday. Each hook reads the JSON file and validates prose locally.\n";
+    let clean_res = evaluate(
+        &config,
+        &EvaluateRequest {
+            text: clean_doc.to_string(),
+            ..EvaluateRequest::default()
+        },
+    );
+    assert!(
+        clean_res.ok && !clean_res.blocked && clean_res.findings.is_empty(),
+        "expected clean doc to have zero findings, got: {:?}",
+        clean_res.findings
+    );
+
+    // 3. Catch spelling, em-dash, spaced-hyphen, colons, hard-ban, jargon, retired-term,
+    //    word-cap, and question-cap violations.
+    let over_section = "word ".repeat(125);
+    let dirty_doc = format!(
+        "Here's a breakdown of the colour palette \u{2014} fast - clean.\n\n\
+         First: note one: note two.\n\n\
+         Let us delve into the primitive subagent workflow. It is worth noting that the executor runs locally.\n\n\
+         ## Oversized Section\n\n{over_section}\n"
+    );
+    let long_q = "Should we migrate every single legacy writing linter into the compiled checks file before the next release cutover window closes tonight?";
+    let long_why = "This matters because ".to_string() + &"extra ".repeat(26) + "context.";
+
+    let dirty_res = evaluate(
+        &config,
+        &EvaluateRequest {
+            text: dirty_doc,
+            questions: vec![QuestionInput {
+                question: long_q.to_string(),
+                why: Some(long_why),
+                options: vec!["Ship now".to_string()],
+            }],
+            ..EvaluateRequest::default()
+        },
+    );
+    assert!(dirty_res.blocked);
+    let rule_ids: Vec<&str> = dirty_res
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert!(rule_ids.contains(&"spelling.british"), "missing spelling: {rule_ids:?}");
+    assert!(rule_ids.contains(&"punctuation.em_dash"), "missing em_dash: {rule_ids:?}");
+    assert!(
+        rule_ids.contains(&"punctuation.spaced_hyphen_dash"),
+        "missing spaced_hyphen_dash: {rule_ids:?}"
+    );
+    assert!(rule_ids.contains(&"punctuation.colons"), "missing colons: {rule_ids:?}");
+    assert!(
+        rule_ids.contains(&"hard_ban.ai-vocab-delve"),
+        "missing hard_ban.ai-vocab-delve: {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"hard_ban.ai-phrase-worth-noting"),
+        "missing hard_ban.ai-phrase-worth-noting: {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"hard_ban.neon-heres-a"),
+        "missing hard_ban.neon-heres-a: {rule_ids:?}"
+    );
+    assert!(rule_ids.contains(&"jargon.forbid"), "missing jargon.forbid: {rule_ids:?}");
+    assert!(rule_ids.contains(&"retired_term"), "missing retired_term: {rule_ids:?}");
+    assert!(
+        rule_ids.contains(&"surface.section_words"),
+        "missing surface.section_words: {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"question.too_long"),
+        "missing question.too_long: {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"question.why_too_long"),
+        "missing question.why_too_long: {rule_ids:?}"
+    );
+
+    // 4. Respect keep_list: soft warnings matching keep_list entries are suppressed.
+    let kept_doc = "This release is a game-changer with three parts, built in order.";
+    let kept_res = evaluate(
+        &config,
+        &EvaluateRequest {
+            text: kept_doc.to_string(),
+            ..EvaluateRequest::default()
+        },
+    );
+    assert!(
+        kept_res.ok && kept_res.findings.is_empty(),
+        "expected keep_list to suppress soft warnings, got: {:?}",
+        kept_res.findings
+    );
+
+    // 5. 1,000-word benchmark against canonical compiled fixture stays under 5 ms.
+    let paragraph = "The compiler reads the writing manifest and resolves rules across owner voice, surface mode, and active model quirks. Every check runs locally without network calls or model inference so local hooks stay fast and predictable for daily engineering work across teams. ";
+    let mut doc = String::from("# Architecture Overview\n\n");
+    for s in 0..5 {
+        doc.push_str(&format!("## Section {}\n\n", s + 1));
+        for _ in 0..5 {
+            doc.push_str(paragraph);
+        }
+        doc.push_str("\n\n```rust\nlet colour = \"grey\";\n```\n\n> Quoted text with favour.\n\n");
+    }
+    let word_count = doc.split_whitespace().count();
+    assert!(word_count >= 1000, "expected >= 1000 words, got {word_count}");
+
+    let req = EvaluateRequest {
+        text: doc,
+        ..EvaluateRequest::default()
+    };
+    let _ = evaluate(&config, &req);
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        samples.push(evaluate(&config, &req).elapsed_us);
+    }
+    samples.sort_unstable();
+    let median_us = samples[samples.len() / 2];
+    eprintln!(
+        "canonical_compiled_desk_docs_1000w: words={word_count}, samples_us={samples:?}, median_us={median_us}"
+    );
+    assert!(
+        median_us < 5_000,
+        "1,000-word canonical evaluation took {median_us} us, exceeding 5,000 us (5 ms) budget"
     );
 }

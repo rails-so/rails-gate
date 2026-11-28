@@ -1,4 +1,7 @@
-use crate::config::{ChecksConfig, EmojiPolicy, HardBan, Severity, SurfaceConfig};
+use crate::config::{
+    ChecksConfig, ColonLevel, EmojiPolicy, HardBan, ParenthesesLevel, PunctuationLevel, Severity,
+    StructuralLevel, SurfaceConfig,
+};
 use crate::mask::{byte_to_utf16, mask_non_prose};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -81,17 +84,65 @@ pub struct EvaluateResult {
     pub findings: Vec<Finding>,
 }
 
+fn resolve_effective_surface(
+    config: &ChecksConfig,
+    surface_name: Option<&str>,
+) -> Option<SurfaceConfig> {
+    let base = surface_name.and_then(|name| config.surfaces.get(name));
+    let l = &config.limits;
+    let has_limits = l.section_words_warn.is_some()
+        || l.section_words_block.is_some()
+        || l.doc_words_warn.is_some()
+        || l.doc_words_block.is_some()
+        || l.question_chars_warn.is_some()
+        || l.question_why_words_warn.is_some();
+
+    if !has_limits && base.is_none() {
+        return None;
+    }
+
+    let b = base.cloned().unwrap_or_default();
+    Some(SurfaceConfig {
+        max_section_words_warn: l.section_words_warn.or(b.max_section_words_warn),
+        max_section_words_block: l.section_words_block.or(b.max_section_words_block),
+        max_doc_words_warn: l.doc_words_warn.or(b.max_doc_words_warn),
+        max_doc_words_block: l.doc_words_block.or(b.max_doc_words_block),
+        max_question_chars: l.question_chars_warn.or(b.max_question_chars),
+        max_why_words: l.question_why_words_warn.or(b.max_why_words),
+        deliverable: b.deliverable,
+    })
+}
+
 pub fn evaluate(config: &ChecksConfig, request: &EvaluateRequest) -> EvaluateResult {
     let started = Instant::now();
     let mut findings = Vec::new();
 
-    let surface_name = request.surface.as_deref();
-    let surface_cfg = surface_name.and_then(|name| config.surfaces.get(name));
+    let surface_name = request.surface.as_deref().or(config.surface.as_deref());
+    let effective_surface = resolve_effective_surface(config, surface_name);
     let is_deliverable = request
         .deliverable
-        .or_else(|| surface_cfg.and_then(|s| s.deliverable))
-        .unwrap_or(false);
-    let check_raw_ids = surface_name != Some("agent-docs");
+        .or_else(|| effective_surface.as_ref().and_then(|s| s.deliverable))
+        .unwrap_or(matches!(
+            surface_name,
+            Some("desk-docs" | "investor" | "landing")
+        ));
+
+    let raw_id_severity = if surface_name == Some("agent-docs") {
+        None
+    } else {
+        match config.structural_checks.raw_ids_in_prose {
+            StructuralLevel::Error => Some(Severity::Block),
+            StructuralLevel::Warn => Some(Severity::Review),
+            StructuralLevel::Off => None,
+        }
+    };
+
+    let keep_lower: Vec<String> = config
+        .keep_list
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
     // Resolve cached compiled regexes once per evaluate() call.
     let compiled_bans: Vec<(&HardBan, Option<Regex>)> = config
@@ -108,7 +159,7 @@ pub fn evaluate(config: &ChecksConfig, request: &EvaluateRequest) -> EvaluateRes
         })
         .collect();
 
-    let compiled_raw_ids: Vec<Regex> = if check_raw_ids {
+    let compiled_raw_ids: Vec<Regex> = if raw_id_severity.is_some() {
         config
             .raw_id_patterns
             .iter()
@@ -127,9 +178,12 @@ pub fn evaluate(config: &ChecksConfig, request: &EvaluateRequest) -> EvaluateRes
                 title,
                 &masked_title,
                 "title",
+                surface_name,
                 is_deliverable,
+                raw_id_severity,
                 &compiled_bans,
                 &compiled_raw_ids,
+                &keep_lower,
                 &mut findings,
             );
         }
@@ -142,14 +196,17 @@ pub fn evaluate(config: &ChecksConfig, request: &EvaluateRequest) -> EvaluateRes
         &request.text,
         &masked_body,
         "body",
+        surface_name,
         is_deliverable,
+        raw_id_severity,
         &compiled_bans,
         &compiled_raw_ids,
+        &keep_lower,
         &mut findings,
     );
 
     // 3. Surface word caps (doc + sections).
-    if let Some(scfg) = surface_cfg {
+    if let Some(scfg) = effective_surface.as_ref() {
         check_word_caps(&request.text, &masked_body, scfg, &mut findings);
     }
 
@@ -157,10 +214,13 @@ pub fn evaluate(config: &ChecksConfig, request: &EvaluateRequest) -> EvaluateRes
     check_questions(
         config,
         &request.questions,
-        surface_cfg,
+        effective_surface.as_ref(),
+        surface_name,
         is_deliverable,
+        raw_id_severity,
         &compiled_bans,
         &compiled_raw_ids,
+        &keep_lower,
         &mut findings,
     );
 
@@ -181,19 +241,92 @@ fn check_prose_chunk(
     original: &str,
     masked: &str,
     location: &str,
+    surface_name: Option<&str>,
     is_deliverable: bool,
+    raw_id_severity: Option<Severity>,
     compiled_bans: &[(&HardBan, Option<Regex>)],
     compiled_raw_ids: &[Regex],
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
     check_spelling(config, original, masked, location, findings);
-    check_punctuation(config, original, masked, location, is_deliverable, findings);
-    if config.emoji_policy == EmojiPolicy::ForbidInAgentProse {
-        check_emoji(original, masked, location, findings);
+    check_punctuation(
+        config,
+        original,
+        masked,
+        location,
+        surface_name,
+        is_deliverable,
+        keep_lower,
+        findings,
+    );
+    match config.emoji_policy {
+        EmojiPolicy::Allow => {}
+        EmojiPolicy::NoneDefault => {
+            check_emoji(original, masked, location, Severity::Block, findings)
+        }
+        EmojiPolicy::PreserveUserOnly => {
+            check_emoji(original, masked, location, Severity::Review, findings)
+        }
     }
-    check_hard_bans(original, masked, location, compiled_bans, findings);
-    check_retired_terms(config, original, masked, location, findings);
-    check_raw_ids(original, masked, location, compiled_raw_ids, findings);
+    let need_lower = compiled_bans.iter().any(|(b, _)| !b.regex)
+        || !config.forbid_jargon.is_empty()
+        || (!config.retired_terms.is_empty()
+            && (config.structural_checks.retired_glossary_terms != StructuralLevel::Off
+                || config.retired_terms.iter().any(|t| t.severity.is_some())));
+    let masked_lower = if need_lower {
+        Some(masked.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    check_hard_bans(
+        original,
+        masked,
+        masked_lower.as_deref(),
+        location,
+        compiled_bans,
+        keep_lower,
+        findings,
+    );
+    check_forbid_jargon(
+        config,
+        original,
+        masked_lower.as_deref(),
+        location,
+        keep_lower,
+        findings,
+    );
+    check_retired_terms(
+        config,
+        original,
+        masked_lower.as_deref(),
+        location,
+        keep_lower,
+        findings,
+    );
+    if let Some(sev) = raw_id_severity {
+        check_raw_ids(original, masked, location, sev, compiled_raw_ids, findings);
+    }
+}
+
+fn is_suppressed_by_keep_list(
+    original: &str,
+    byte_start: usize,
+    byte_end: usize,
+    severity: Severity,
+    keep_lower: &[String],
+) -> bool {
+    if severity == Severity::Block || keep_lower.is_empty() {
+        return false;
+    }
+    let Some(slice) = original.get(byte_start..byte_end) else {
+        return false;
+    };
+    let matched_lower = slice.to_ascii_lowercase();
+    keep_lower
+        .iter()
+        .any(|k| matched_lower == *k || matched_lower.contains(k.as_str()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,7 +361,7 @@ fn check_spelling(
     location: &str,
     findings: &mut Vec<Finding>,
 ) {
-    if config.spelling.is_empty() {
+    if config.spelling_forms.is_empty() {
         return;
     }
     let bytes = masked.as_bytes();
@@ -248,10 +381,10 @@ fn check_spelling(
                     *dst = src.to_ascii_lowercase();
                 }
                 let lower = std::str::from_utf8(&lower_buf[..word_len]).unwrap_or("");
-                config.spelling.get(lower)
+                config.spelling_forms.get(lower)
             } else {
                 let lower = word.to_ascii_lowercase();
-                config.spelling.get(&lower)
+                config.spelling_forms.get(&lower)
             };
             if let Some(american) = american {
                 let cased = match_case(word, american);
@@ -291,67 +424,230 @@ fn match_case(word: &str, replacement: &str) -> String {
     }
 }
 
+fn punct_severity(level: PunctuationLevel) -> Option<Severity> {
+    match level {
+        PunctuationLevel::Forbid => Some(Severity::Block),
+        PunctuationLevel::Warn => Some(Severity::Review),
+        PunctuationLevel::Allow => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_punctuation(
     config: &ChecksConfig,
     original: &str,
     masked: &str,
     location: &str,
+    surface_name: Option<&str>,
     is_deliverable: bool,
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
     let p = &config.punctuation;
+    let em_sev = punct_severity(p.em_dash);
+    let en_sev = punct_severity(p.en_dash);
+    let excl_sev = if is_deliverable {
+        punct_severity(p.exclamation_in_deliverables)
+    } else {
+        None
+    };
+
     for (idx, ch) in masked.char_indices() {
         let end = idx + ch.len_utf8();
         match ch {
-            '\u{2014}' if p.no_em_dash => {
-                push_finding(
-                    findings,
-                    original,
-                    idx,
-                    end,
-                    "punctuation.em_dash",
-                    Severity::Block,
-                    "Avoid em dashes in prose.",
-                    Some(", ".to_string()),
-                    location,
-                );
-            }
-            '\u{2013}' if p.no_en_dash => {
-                push_finding(
-                    findings,
-                    original,
-                    idx,
-                    end,
-                    "punctuation.en_dash",
-                    Severity::Block,
-                    "Avoid en dashes in prose.",
-                    Some("-".to_string()),
-                    location,
-                );
-            }
-            '!' if p.no_exclamation_in_deliverables && is_deliverable => {
-                // Skip markdown image prefix `![`
-                let next_is_bracket = masked.as_bytes().get(end) == Some(&b'[');
-                if !next_is_bracket {
+            '\u{2014}' => {
+                if let Some(sev) = em_sev {
                     push_finding(
                         findings,
                         original,
                         idx,
                         end,
-                        "punctuation.exclamation",
-                        Severity::Block,
-                        "Avoid exclamation marks in deliverable prose.",
-                        Some(".".to_string()),
+                        "punctuation.em_dash",
+                        sev,
+                        "Avoid em dashes in prose.",
+                        Some(", ".to_string()),
                         location,
                     );
+                }
+            }
+            '\u{2013}' => {
+                if let Some(sev) = en_sev {
+                    push_finding(
+                        findings,
+                        original,
+                        idx,
+                        end,
+                        "punctuation.en_dash",
+                        sev,
+                        "Avoid en dashes in prose.",
+                        Some("-".to_string()),
+                        location,
+                    );
+                }
+            }
+            '!' => {
+                if let Some(sev) = excl_sev {
+                    // Skip markdown image prefix `![`
+                    let next_is_bracket = masked.as_bytes().get(end) == Some(&b'[');
+                    if !next_is_bracket {
+                        push_finding(
+                            findings,
+                            original,
+                            idx,
+                            end,
+                            "punctuation.exclamation",
+                            sev,
+                            "Avoid exclamation marks in deliverable prose.",
+                            Some(".".to_string()),
+                            location,
+                        );
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    if p.no_prose_parens {
-        check_prose_parens(original, masked, location, findings);
+    if let Some(sev) = punct_severity(p.spaced_hyphen_dash) {
+        check_spaced_hyphen_dash(original, masked, location, sev, findings);
+    }
+
+    if surface_name != Some("agent-docs") {
+        let paren_sev = match p.parentheses {
+            ParenthesesLevel::ForbidProse => Some(Severity::Review),
+            ParenthesesLevel::WarnProse => Some(Severity::Note),
+            ParenthesesLevel::Allow => None,
+        };
+        if let Some(sev) = paren_sev {
+            check_prose_parens(original, masked, location, sev, keep_lower, findings);
+        }
+    }
+
+    if p.colons == ColonLevel::MaxOnePerParagraph {
+        check_colons_per_paragraph(original, masked, location, findings);
+    }
+}
+
+fn check_spaced_hyphen_dash(
+    original: &str,
+    masked: &str,
+    location: &str,
+    severity: Severity,
+    findings: &mut Vec<Finding>,
+) {
+    let mut line_start = 0;
+    for line in masked.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        // Skip markdown tables and horizontal rules.
+        if !trimmed.starts_with('|') {
+            let bytes = line.as_bytes();
+            let mut seen_non_ws = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                if !bytes[i].is_ascii_whitespace() {
+                    seen_non_ws = true;
+                }
+                if seen_non_ws
+                    && i + 2 < bytes.len()
+                    && (bytes[i] == b' ' || bytes[i] == b'\t')
+                    && bytes[i + 1] == b'-'
+                    && (bytes[i + 2] == b' ' || bytes[i + 2] == b'\t')
+                {
+                    let abs_start = line_start + i;
+                    let abs_end = line_start + i + 3;
+                    push_finding(
+                        findings,
+                        original,
+                        abs_start,
+                        abs_end,
+                        "punctuation.spaced_hyphen_dash",
+                        severity,
+                        "Avoid spaced hyphen dashes in prose; use a comma or period.",
+                        Some(", ".to_string()),
+                        location,
+                    );
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        line_start += line.len();
+    }
+}
+
+fn check_colons_per_paragraph(
+    original: &str,
+    masked: &str,
+    location: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let mut para_start = 0usize;
+    let mut para_colons = 0usize;
+    let mut second_colon_pos: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for line in masked.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if para_colons > 1 {
+                if let Some(pos) = second_colon_pos {
+                    push_finding(
+                        findings,
+                        original,
+                        pos,
+                        pos + 1,
+                        "punctuation.colons",
+                        Severity::Review,
+                        "Use at most one colon per paragraph.",
+                        None,
+                        location,
+                    );
+                }
+            }
+            offset += line.len();
+            para_start = offset;
+            para_colons = 0;
+            second_colon_pos = None;
+            continue;
+        }
+
+        // Skip markdown headings and table rows.
+        if !is_md_heading(trimmed) && !trimmed.starts_with('|') {
+            let bytes = line.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == b':' {
+                    // Ignore URL schemes (`://`) and time/ratio digits (`12:30`).
+                    let is_scheme = bytes.get(idx + 1..idx + 3) == Some(b"//");
+                    let is_digit_pair = idx > 0
+                        && bytes[idx - 1].is_ascii_digit()
+                        && bytes.get(idx + 1).is_some_and(|n| n.is_ascii_digit());
+                    if !is_scheme && !is_digit_pair {
+                        para_colons += 1;
+                        if para_colons == 2 && second_colon_pos.is_none() {
+                            second_colon_pos = Some(offset + idx);
+                        }
+                    }
+                }
+            }
+        }
+        offset += line.len();
+    }
+
+    if offset > para_start && para_colons > 1 {
+        if let Some(pos) = second_colon_pos {
+            push_finding(
+                findings,
+                original,
+                pos,
+                pos + 1,
+                "punctuation.colons",
+                Severity::Review,
+                "Use at most one colon per paragraph.",
+                None,
+                location,
+            );
+        }
     }
 }
 
@@ -359,6 +655,8 @@ fn check_prose_parens(
     original: &str,
     masked: &str,
     location: &str,
+    severity: Severity,
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
     // Check line-by-line, skipping markdown table rows (lines starting with `|`).
@@ -380,17 +678,21 @@ fn check_prose_parens(
                         }) {
                             let abs_start = line_start + i;
                             let abs_end = line_start + close + 1;
-                            push_finding(
-                                findings,
-                                original,
-                                abs_start,
-                                abs_end,
-                                "punctuation.prose_parens",
-                                Severity::Review,
-                                "Avoid parentheses in prose; fold into the sentence or split.",
-                                None,
-                                location,
-                            );
+                            if !is_suppressed_by_keep_list(
+                                original, abs_start, abs_end, severity, keep_lower,
+                            ) {
+                                push_finding(
+                                    findings,
+                                    original,
+                                    abs_start,
+                                    abs_end,
+                                    "punctuation.prose_parens",
+                                    severity,
+                                    "Avoid parentheses in prose; fold into the sentence or split.",
+                                    None,
+                                    location,
+                                );
+                            }
                         }
                         i = close + 1;
                         continue;
@@ -431,7 +733,13 @@ fn is_emoji_extender(ch: char) -> bool {
     matches!(cp, 0xFE0F | 0x200D | 0x1F3FB..=0x1F3FF)
 }
 
-fn check_emoji(original: &str, masked: &str, location: &str, findings: &mut Vec<Finding>) {
+fn check_emoji(
+    original: &str,
+    masked: &str,
+    location: &str,
+    severity: Severity,
+    findings: &mut Vec<Finding>,
+) {
     let mut iter = masked.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
         if is_emoji_char(ch) {
@@ -450,7 +758,7 @@ fn check_emoji(original: &str, masked: &str, location: &str, findings: &mut Vec<
                 start,
                 end,
                 "emoji.forbid",
-                Severity::Block,
+                severity,
                 "Remove emoji from agent prose.",
                 Some(String::new()),
                 location,
@@ -470,23 +778,29 @@ fn ban_applies_to_surface(ban: &HardBan, surface: Option<&str>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_hard_bans(
     original: &str,
     masked: &str,
+    masked_lower: Option<&str>,
     location: &str,
     compiled_bans: &[(&HardBan, Option<Regex>)],
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
-    let masked_lower = if compiled_bans.iter().any(|(b, _)| !b.regex) {
-        Some(masked.to_ascii_lowercase())
-    } else {
-        None
-    };
-
     for (ban, maybe_re) in compiled_bans {
         let rule_id = format!("hard_ban.{}", ban.id);
         if let Some(re) = maybe_re {
             for m in re.find_iter(masked) {
+                if is_suppressed_by_keep_list(
+                    original,
+                    m.start(),
+                    m.end(),
+                    ban.severity,
+                    keep_lower,
+                ) {
+                    continue;
+                }
                 push_finding(
                     findings,
                     original,
@@ -501,7 +815,7 @@ fn check_hard_bans(
             }
         } else if !ban.regex && !ban.pattern.is_empty() {
             let needle = ban.pattern.to_ascii_lowercase();
-            let hay = masked_lower.as_deref().unwrap_or("");
+            let hay = masked_lower.unwrap_or("");
             let need_left_boundary = needle
                 .as_bytes()
                 .first()
@@ -517,6 +831,9 @@ fn check_hard_bans(
                 need_left_boundary,
                 need_right_boundary,
             ) {
+                if is_suppressed_by_keep_list(original, start, end, ban.severity, keep_lower) {
+                    continue;
+                }
                 push_finding(
                     findings,
                     original,
@@ -533,25 +850,74 @@ fn check_hard_bans(
     }
 }
 
+fn check_forbid_jargon(
+    config: &ChecksConfig,
+    original: &str,
+    masked_lower: Option<&str>,
+    location: &str,
+    keep_lower: &[String],
+    findings: &mut Vec<Finding>,
+) {
+    if config.forbid_jargon.is_empty() {
+        return;
+    }
+    let hay = masked_lower.unwrap_or("").as_bytes();
+    for jargon in &config.forbid_jargon {
+        if jargon.is_empty() {
+            continue;
+        }
+        let needle = jargon.to_ascii_lowercase();
+        for (start, end) in find_ascii_literal_matches(hay, needle.as_bytes(), true, true) {
+            if is_suppressed_by_keep_list(original, start, end, Severity::Review, keep_lower) {
+                continue;
+            }
+            push_finding(
+                findings,
+                original,
+                start,
+                end,
+                "jargon.forbid",
+                Severity::Review,
+                format!(
+                    "Avoid internal jargon '{}'; use plain everyday language.",
+                    &original[start..end]
+                ),
+                None,
+                location,
+            );
+        }
+    }
+}
+
 fn check_retired_terms(
     config: &ChecksConfig,
     original: &str,
-    masked: &str,
+    masked_lower: Option<&str>,
     location: &str,
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
     if config.retired_terms.is_empty() {
         return;
     }
-    let lower = masked.to_ascii_lowercase();
-    let hay = lower.as_bytes();
+    let default_sev = match config.structural_checks.retired_glossary_terms {
+        StructuralLevel::Error => Some(Severity::Block),
+        StructuralLevel::Warn => Some(Severity::Review),
+        StructuralLevel::Off => None,
+    };
+    let hay = masked_lower.unwrap_or("").as_bytes();
     for term in &config.retired_terms {
-        if term.word.is_empty() {
+        if term.term.is_empty() {
             continue;
         }
-        let needle = term.word.to_ascii_lowercase();
-        let severity = term.severity.unwrap_or(Severity::Block);
+        let Some(severity) = term.severity.or(default_sev) else {
+            continue;
+        };
+        let needle = term.term.to_ascii_lowercase();
         for (start, end) in find_ascii_literal_matches(hay, needle.as_bytes(), true, true) {
+            if is_suppressed_by_keep_list(original, start, end, severity, keep_lower) {
+                continue;
+            }
             push_finding(
                 findings,
                 original,
@@ -561,9 +927,9 @@ fn check_retired_terms(
                 severity,
                 format!(
                     "Retired term '{}'; use '{}' instead.",
-                    &original[start..end], term.use_term
+                    &original[start..end], term.replacement
                 ),
-                Some(term.use_term.clone()),
+                Some(term.replacement.clone()),
                 location,
             );
         }
@@ -605,6 +971,7 @@ fn check_raw_ids(
     original: &str,
     masked: &str,
     location: &str,
+    severity: Severity,
     compiled_raw_ids: &[Regex],
     findings: &mut Vec<Finding>,
 ) {
@@ -616,8 +983,11 @@ fn check_raw_ids(
                 m.start(),
                 m.end(),
                 "raw_id",
-                Severity::Block,
-                format!("Avoid raw identifier '{}' in person-facing prose.", m.as_str()),
+                severity,
+                format!(
+                    "Avoid raw identifier '{}' in person-facing prose.",
+                    m.as_str()
+                ),
                 None,
                 location,
             );
@@ -702,10 +1072,7 @@ fn check_word_caps(
             if offset > cur_start {
                 sections.push((cur_name.clone(), cur_start, offset));
             }
-            cur_name = trimmed
-                .trim_start_matches('#')
-                .trim()
-                .to_string();
+            cur_name = trimmed.trim_start_matches('#').trim().to_string();
             if cur_name.is_empty() {
                 cur_name = "section".to_string();
             }
@@ -775,13 +1142,17 @@ fn count_words(s: &str) -> usize {
         .count()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_questions(
     config: &ChecksConfig,
     questions: &[QuestionInput],
     surface_cfg: Option<&SurfaceConfig>,
+    surface_name: Option<&str>,
     is_deliverable: bool,
+    raw_id_severity: Option<Severity>,
     compiled_bans: &[(&HardBan, Option<Regex>)],
     compiled_raw_ids: &[Regex],
+    keep_lower: &[String],
     findings: &mut Vec<Finding>,
 ) {
     let max_q_chars = surface_cfg.and_then(|s| s.max_question_chars);
@@ -818,9 +1189,12 @@ fn check_questions(
             &q.question,
             &masked_q,
             &q_loc,
+            surface_name,
             is_deliverable,
+            raw_id_severity,
             compiled_bans,
             compiled_raw_ids,
+            keep_lower,
             findings,
         );
 
@@ -852,9 +1226,12 @@ fn check_questions(
                 why,
                 &masked_why,
                 &why_loc,
+                surface_name,
                 is_deliverable,
+                raw_id_severity,
                 compiled_bans,
                 compiled_raw_ids,
+                keep_lower,
                 findings,
             );
         }
@@ -867,9 +1244,12 @@ fn check_questions(
                 opt,
                 &masked_opt,
                 &opt_loc,
+                surface_name,
                 is_deliverable,
+                raw_id_severity,
                 compiled_bans,
                 compiled_raw_ids,
+                keep_lower,
                 findings,
             );
         }
