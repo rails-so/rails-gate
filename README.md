@@ -21,18 +21,12 @@ Run `cargo build --locked` and `cargo test --locked`. The gate does not implemen
 - **Store:** On Linux with Rust 1.89 or newer, use `PermitLedger::create_durable` only for provisioning a new directory and `PermitLedger::open_durable` thereafter. Put it on a trusted, private local filesystem with directory locks and fsync support. Never create a replacement when open fails or restore an older snapshot: keep the path and state across restarts. The store permits one open ledger at a time, uses a checksummed atomic snapshot, and rejects invalid state or failed writes. After a write failure, stop dispatch and reopen; a commit may have reached disk even if the caller did not receive success. The 16 MiB snapshot limit fails closed; retention/export or a higher-capacity backend is required before reaching it. `resolution_receipt` is an internal audit lookup, not a caller-authorized endpoint. `PermitLedger::default()` remains in-memory only.
 - **Cutover boundary:** Use the existing T3 contracts for authorization projection, runtime requests, offered decisions and dispatch, not a second wire schema. Re-register pending requests from the current trusted provider projection after restart; their prompt and offered choices are not restored from storage. At live cutover the host must supply a trusted clock and invocation provenance, hold live authorization and consume under the same transaction or lock, and durably deduplicate provider dispatch. UI hold/retry, steer/queue fallback, note throttling, and provider dispatch/sequence receipts remain integration work; do not treat a gate receipt as provider delivery or removal of the fork dependency.
 
-Reference owners: `shelf-group/rails-one` at `c7a04b6a10a57c3bea4839bd4258486e9b908be8`, `runner/chat-bridge-lane-permits.mjs` and `runner/chat-bridge-permit-rule.mjs`; the T3 fork at `19326d148e1`, `apps/server/src/mcp/toolkits/thread/pendingRequests.ts`, `apps/server/src/mcp/McpToolAccess.ts`, and `apps/server/src/mcp/threadAccess.ts`. To run the optional cross-repo proof against a local Rails One checkout, set `RAILS_LANE_PERMIT_RULE` to the absolute path to the classifier and run `cargo test --locked --test lane_permit_reference -- --ignored` on Linux with Git and Node installed.
+To run the optional cross-repo classifier proof against a local checkout, set `RAILS_LANE_PERMIT_RULE` to the absolute path to the classifier and run `cargo test --locked --test lane_permit_reference -- --ignored` on Linux with Git and Node installed.
 
 ## Repository Map
 
-Keep all five target repositories private during setup. Owners below are functional owners, not GitHub team assignments.
-
-| Repo | Tier | License | Owner |
-| --- | --- | --- | --- |
-| `shelf-group/rails` | 1: self-hostable | FSL-1.1-MIT; contracts and specs MIT | Rails modular arch |
-| `shelf-group/rails-cloud` | 2: managed hosting | Proprietary | Rails Cloud |
-| `shelf-group/botplace` | 3: marketplace | Proprietary | Botplace |
-| `shelf-group/rails-gate` | Companion: local hook binary | MIT | Rails Gate |
-| `shelf-group/rails-ios` | Companion: native client | Proprietary | Rails iOS |
-
-`shelf-group/rails-one` remains the pre-GA source of truth and is unchanged.
+| Repo | Role | License |
+| --- | --- | --- |
+| `rails-so/rails` | Open-source primitives, CLI, specs, and self-hostable core | MIT (packages/CLI) / FSL-1.1-MIT (workspace core) |
+| `rails-so/rails-gate` | Local policy-hook binary and writing/permit crates | MIT |
+| `rails-so/agent-lb` | Local model load balancer | MIT |
